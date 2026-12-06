@@ -105,6 +105,7 @@ type model struct {
 	tagFilter   string // tag chosen in the sidebar
 	draftTags   string // tags being edited, as typed
 	focusSearch bool   // give the search box the focus in the next frame
+	lastPull    time.Time
 	theme       *themeSource
 	sample      string
 	proc        processedCache
@@ -276,6 +277,18 @@ func (m *model) invalidate() {
 
 func (m *model) refresh() { m.materials = m.st.List() }
 
+// pullMaterials notices a text that repi serve saved while this window was
+// open, and puts it in the list.
+func (m *model) pullMaterials() {
+	if m.st == nil || time.Since(m.lastPull) < 2*time.Second {
+		return
+	}
+	m.lastPull = time.Now()
+	if m.st.Absorb() {
+		m.refresh()
+	}
+}
+
 // Audio implements player.Source.
 func (m *model) Audio(ctx context.Context, i int) (string, error) {
 	m.mu.Lock()
@@ -437,6 +450,7 @@ func (m *model) saveProgress(force bool) {
 		return
 	}
 	m.cur.Index, m.cur.Mode, m.cur.Repeat = s.Index, int(s.Mode), s.Repeat
+	m.cur.Opened = time.Now()
 	m.savedIdx, m.lastSaved = s.Index, time.Now()
 	m.st.Update(m.cur)
 }

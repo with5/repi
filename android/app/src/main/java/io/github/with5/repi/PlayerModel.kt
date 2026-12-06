@@ -29,6 +29,9 @@ data class PlayState(
     val repeat: Int = 3,
     val rep: Int = 0,
     val speed: Float = 1f,
+    val sleepUntil: Long = 0,
+    val rangeStart: Int = -1,
+    val rangeEnd: Int = -1,
 )
 
 /** The app's view of the playback service, through a MediaController. */
@@ -88,6 +91,9 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 repeat = extras.getInt(PlaybackService.KEY_REPEAT, it.repeat),
                 rep = extras.getInt(PlaybackService.KEY_REP, 0),
                 speed = c.playbackParameters.speed,
+                sleepUntil = extras.getLong(PlaybackService.KEY_SLEEP, it.sleepUntil),
+                rangeStart = extras.getInt(PlaybackService.KEY_RANGE_START, it.rangeStart),
+                rangeEnd = extras.getInt(PlaybackService.KEY_RANGE_END, it.rangeEnd),
             )
         }
     }
@@ -109,7 +115,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val start = if (index >= 0) index else library.progress(id).index
-        _state.update { it.copy(materialId = id, index = start, rep = 0) }
+        // A sentence range belongs to the material it was chosen on.
+        _state.update { it.copy(materialId = id, index = start, rep = 0, rangeStart = -1, rangeEnd = -1) }
         c.sendCustomCommand(
             SessionCommand(PlaybackService.CMD_OPEN, Bundle.EMPTY),
             Bundle().apply {
@@ -136,11 +143,37 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun next() = controller?.seekToNextMediaItem()
     fun previous() = controller?.seekToPreviousMediaItem()
 
-    /** Jumps to sentence [i] and plays it. */
+    /** Jumps to sentence [i] and plays it. A jump outside a sentence range clears that range. */
     fun seekTo(i: Int) {
         val c = controller ?: return
+        val s = _state.value
+        if (s.rangeStart >= 0 && s.rangeEnd >= s.rangeStart && (i < s.rangeStart || i > s.rangeEnd)) {
+            setRange(-1, -1)
+        }
         c.seekTo(i, 0)
         c.play()
+    }
+
+    /** [minutes] of 0 cancels. The player stops at the end of the sentence that is on when time runs out. */
+    fun setSleep(minutes: Int) {
+        val until = if (minutes <= 0) 0L else System.currentTimeMillis() + minutes * 60_000L
+        _state.update { it.copy(sleepUntil = until) }
+        controller?.sendCustomCommand(
+            SessionCommand(PlaybackService.CMD_SLEEP, Bundle.EMPTY),
+            Bundle().apply { putLong(PlaybackService.KEY_SLEEP, until) },
+        )
+    }
+
+    /** A range loops from [start] through [end]. [end] below [start] means the end is not chosen yet. */
+    fun setRange(start: Int, end: Int) {
+        _state.update { it.copy(rangeStart = start, rangeEnd = end) }
+        controller?.sendCustomCommand(
+            SessionCommand(PlaybackService.CMD_RANGE, Bundle.EMPTY),
+            Bundle().apply {
+                putInt(PlaybackService.KEY_RANGE_START, start)
+                putInt(PlaybackService.KEY_RANGE_END, end)
+            },
+        )
     }
 
     fun setMode(mode: Mode, repeat: Int) {

@@ -83,16 +83,22 @@ func (s *Store) AddWord(w Word, now time.Time) {
 		w.Interval, w.Reps, w.Lapses, w.Reviewed = 0, 0, 0, time.Time{}
 		s.f.Words = append(s.f.Words, &w)
 	}
+	delete(s.f.Removed, wordKey(w.Word))
 	s.mu.Unlock()
 	s.Save()
 }
 
-// RemoveWord forgets word.
+// RemoveWord forgets word. The deletion is remembered so a phone that still
+// has the word does not write it back, unless it was saved there later.
 func (s *Store) RemoveWord(word string) {
 	s.mu.Lock()
 	if i, w := s.find(word); w != nil {
 		s.f.Words = append(s.f.Words[:i], s.f.Words[i+1:]...)
 	}
+	if s.f.Removed == nil {
+		s.f.Removed = map[string]time.Time{}
+	}
+	s.f.Removed[wordKey(word)] = time.Now()
 	s.mu.Unlock()
 	s.Save()
 }

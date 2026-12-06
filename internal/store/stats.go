@@ -46,6 +46,7 @@ func (s *Store) AddListen(now time.Time, id int, d time.Duration) {
 // Daily returns the last n days up to and including today, oldest first;
 // days without listening are zero.
 func (s *Store) Daily(now time.Time, n int) []DayStat {
+	extra := phoneDayTotals(s.path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]DayStat, n)
@@ -53,16 +54,25 @@ func (s *Store) Daily(now time.Time, n int) []DayStat {
 	today := time.Date(y, mo, d, 0, 0, 0, 0, now.Location())
 	for i := range out {
 		day := today.AddDate(0, 0, i-(n-1))
-		out[i] = DayStat{Day: day, Listened: time.Duration(s.f.Listened[day.Format(dayLayout)]) * time.Millisecond}
+		key := day.Format(dayLayout)
+		out[i] = DayStat{Day: day, Listened: time.Duration(s.f.Listened[key]+extra[key]) * time.Millisecond}
 	}
 	return out
 }
 
 // TotalListened is all the time ever listened, and the number of days with any.
 func (s *Store) TotalListened() (total time.Duration, days int) {
+	extra := phoneDayTotals(s.path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, ms := range s.f.Listened {
+	seen := map[string]int64{}
+	for day, ms := range s.f.Listened {
+		seen[day] += ms
+	}
+	for day, ms := range extra {
+		seen[day] += ms
+	}
+	for _, ms := range seen {
 		if ms > 0 {
 			total += time.Duration(ms) * time.Millisecond
 			days++
@@ -74,14 +84,19 @@ func (s *Store) TotalListened() (total time.Duration, days int) {
 // Streak counts the consecutive days with listening that end today, or
 // yesterday when today has none yet.
 func (s *Store) Streak(now time.Time) int {
+	extra := phoneDayTotals(s.path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	heard := func(day time.Time) bool {
+		key := day.Format(dayLayout)
+		return s.f.Listened[key]+extra[key] > 0
+	}
 	day := now
-	if s.f.Listened[day.Format(dayLayout)] <= 0 {
+	if !heard(day) {
 		day = day.AddDate(0, 0, -1)
 	}
 	n := 0
-	for s.f.Listened[day.Format(dayLayout)] > 0 {
+	for heard(day) {
 		n++
 		day = day.AddDate(0, 0, -1)
 	}
@@ -90,9 +105,10 @@ func (s *Store) Streak(now time.Time) int {
 
 // MaterialListened is the time heard of material id.
 func (s *Store) MaterialListened(id int) time.Duration {
+	extra := phoneMaterialTotals(s.path)[id]
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Duration(s.f.PerMaterial[id]) * time.Millisecond
+	return time.Duration(s.f.PerMaterial[id]+extra) * time.Millisecond
 }
 
 // MaterialStat is the time heard of one material.
@@ -104,11 +120,12 @@ type MaterialStat struct {
 
 // ByMaterial lists the materials with any listening, longest first.
 func (s *Store) ByMaterial() []MaterialStat {
+	extra := phoneMaterialTotals(s.path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []MaterialStat
 	for _, m := range s.f.Materials {
-		if ms := s.f.PerMaterial[m.ID]; ms > 0 {
+		if ms := s.f.PerMaterial[m.ID] + extra[m.ID]; ms > 0 {
 			out = append(out, MaterialStat{m.ID, m.Title, time.Duration(ms) * time.Millisecond})
 		}
 	}

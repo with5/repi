@@ -4,7 +4,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,12 +25,14 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,13 +54,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.with5.repi.Material
 import io.github.with5.repi.PlayerModel
 import io.github.with5.repi.R
+import io.github.with5.repi.StudyModel
+import io.github.with5.repi.filterMaterials
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) {
+fun LibraryScreen(model: PlayerModel, study: StudyModel, onRemote: () -> Unit, onNews: () -> Unit, onWords: () -> Unit, onStats: () -> Unit) {
     val materials by model.library.materials.collectAsStateWithLifecycle()
     val state by model.state.collectAsStateWithLifecycle()
     val message by model.message.collectAsStateWithLifecycle()
+    val studyMessage by study.message.collectAsStateWithLifecycle()
+    val query by study.query.collectAsStateWithLifecycle()
+    val tag by study.tag.collectAsStateWithLifecycle()
+    val metaTick by study.metaTick.collectAsStateWithLifecycle()
+    val words by study.words.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var confirmDelete by remember { mutableStateOf<Material?>(null) }
 
@@ -70,12 +81,25 @@ fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) 
             model.messageShown()
         }
     }
+    LaunchedEffect(studyMessage) {
+        studyMessage?.let {
+            snackbar.showSnackbar(it)
+            study.messageShown()
+        }
+    }
+    val shown = filterMaterials(materials, query, tag, { study.isPinned(it) }, { study.tagsOf(it) })
+    val tags = study.tagCounts(materials)
+    val due = words.words.count { io.github.with5.repi.isDue(it, java.time.ZonedDateTime.now()) }
+    // Reading this redraws pins and tags, which live outside a flow of their own.
+    val libraryRevision = metaTick
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Repi") },
                 actions = {
+                    TextButton(onClick = onWords) { Text(if (due > 0) "生词 $due" else "生词") }
+                    TextButton(onClick = onStats) { Text("统计") }
                     TextButton(onClick = onNews) {
                         Icon(painterResource(R.drawable.ic_news), null)
                         Spacer(Modifier.width(6.dp))
@@ -115,6 +139,8 @@ fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) 
             return@Scaffold
         }
         // one column on a phone held upright, more side by side in landscape
+        // libraryRevision changes when a pin or a synced tag changes.
+        if (libraryRevision < 0) return@Scaffold
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 300.dp),
             modifier = Modifier.fillMaxSize(),
@@ -126,13 +152,36 @@ fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) 
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(materials, key = { it.id }) { m ->
+            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        query, study::setQuery, Modifier.fillMaxWidth(),
+                        label = { Text("搜索标题") }, singleLine = true,
+                    )
+                    if (tags.isNotEmpty()) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            tags.forEach { (name, count) ->
+                                FilterChip(
+                                    selected = tag.equals(name, true),
+                                    onClick = { study.toggleTag(name) },
+                                    label = { Text("$name $count") },
+                                )
+                            }
+                        }
+                    }
+                    if (shown.isEmpty()) Text("没有匹配的材料", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            items(shown, key = { it.id }) { m ->
                 MaterialCard(
                     m,
                     index = if (m.id == state.materialId) state.index else model.library.progress(m.id).index,
                     current = m.id == state.materialId,
+                    pinned = study.isPinned(m.id),
+                    tags = study.tagsOf(m.id),
                     onClick = { model.open(m.id) },
                     onLongClick = { confirmDelete = m },
+                    onPin = { study.togglePin(m.id) },
                 )
             }
         }
@@ -144,7 +193,7 @@ fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) 
             title = { Text("删除材料") },
             text = { Text("从手机上删除「${m.manifest.title}」？电脑上的不受影响。") },
             confirmButton = {
-                TextButton(onClick = { model.delete(m.id); confirmDelete = null }) { Text("删除") }
+                TextButton(onClick = { study.forget(m.id); model.delete(m.id); confirmDelete = null }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("取消") } },
         )
@@ -153,7 +202,10 @@ fun LibraryScreen(model: PlayerModel, onRemote: () -> Unit, onNews: () -> Unit) 
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MaterialCard(m: Material, index: Int, current: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun MaterialCard(
+    m: Material, index: Int, current: Boolean, pinned: Boolean, tags: List<String>,
+    onClick: () -> Unit, onLongClick: () -> Unit, onPin: () -> Unit,
+) {
     val n = m.manifest.sentences.size
     Card(
         Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick),
@@ -164,14 +216,18 @@ private fun MaterialCard(m: Material, index: Int, current: Boolean, onClick: () 
         },
     ) {
         Column(Modifier.padding(16.dp)) {
-            Text(
-                m.manifest.title, style = MaterialTheme.typography.titleMedium,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    m.manifest.title, style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onPin) { Text(if (pinned) "已置顶" else "置顶") }
+            }
             Spacer(Modifier.padding(2.dp))
             val lang = if (m.manifest.lang == "zh") "中文" else "英语"
+            val tagLine = if (tags.isEmpty()) "" else " · " + tags.joinToString(" ")
             Text(
-                "$lang · $n 句 · 听到第 ${(index + 1).coerceAtMost(n)} 句",
+                "$lang · $n 句 · 听到第 ${(index + 1).coerceAtMost(n)} 句$tagLine",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -35,10 +37,25 @@ class PlaybackService : MediaSessionService() {
     private var mode = Mode.LoopAll
     private var repeat = 1
     private var rep = 0 // times the current sentence has been heard, less one
+    private var sleepUntil = 0L
+    private var rangeStart = -1
+    private var rangeEnd = -1
+    private var anchorIndex = -1
+    private var anchorPos = 0L
+    private var lastFlush = 0L
+    private lateinit var stats: ListenStats
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            sample()
+            handler.postDelayed(this, 500)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         library = Library.get(this)
+        stats = ListenStats.get(this)
         player = ExoPlayer.Builder(this)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -63,6 +80,7 @@ class PlaybackService : MediaSessionService() {
             .setCallback(callback)
             .setSessionActivity(open)
             .build()
+        handler.post(tick)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
@@ -72,10 +90,38 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(tick)
         saveIndex()
+        stats.flush()
         session.release()
         player.release()
         super.onDestroy()
+    }
+
+    /** Counts media time that actually played, and stops at a sentence end once the sleep timer has run out. */
+    private fun sample() {
+        val m = material ?: return
+        val index = player.currentMediaItemIndex
+        val pos = player.currentPosition
+        if (player.isPlaying) {
+            val heard = heardDelta(anchorIndex, anchorPos, index, pos)
+            if (heard > 0) {
+                stats.add(java.time.LocalDate.now(), m.id, m.manifest.source?.id ?: 0, heard)
+            }
+            val left = player.duration - pos
+            if (sleepUntil > 0 && System.currentTimeMillis() >= sleepUntil && left in 0..450) {
+                player.pause()
+                sleepUntil = 0
+                publishState()
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastFlush > 5_000) {
+                stats.flush()
+                lastFlush = now
+            }
+        }
+        anchorIndex = index
+        anchorPos = pos
     }
 
     private val listener = object : Player.Listener {
@@ -86,7 +132,12 @@ class PlaybackService : MediaSessionService() {
                 rep = 0
                 saveIndex()
             }
+            if (sleepUntil > 0 && System.currentTimeMillis() >= sleepUntil) {
+                player.pause()
+                sleepUntil = 0
+            }
             applyRepeatMode()
+            clampRange()
             publishState()
         }
 
@@ -106,6 +157,15 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /** A sentence range loops inside itself. A half-chosen range does not. */
+    private fun clampRange() {
+        if (rangeStart < 0 || rangeEnd < rangeStart) return
+        val i = player.currentMediaItemIndex
+        if (i in rangeStart..rangeEnd) return
+        val n = material?.manifest?.sentences?.size ?: return
+        player.seekTo(rangeStart.coerceIn(0, n - 1), 0)
+    }
+
     private fun saveIndex() {
         val m = material ?: return
         if (player.mediaItemCount > 0) library.saveIndex(m.id, player.currentMediaItemIndex)
@@ -118,6 +178,9 @@ class PlaybackService : MediaSessionService() {
             putInt(KEY_MODE, mode.ordinal)
             putInt(KEY_REPEAT, repeat)
             putInt(KEY_REP, rep)
+            putLong(KEY_SLEEP, sleepUntil)
+            putInt(KEY_RANGE_START, rangeStart)
+            putInt(KEY_RANGE_END, rangeEnd)
         })
     }
 
@@ -150,6 +213,9 @@ class PlaybackService : MediaSessionService() {
             mode = p.mode
             repeat = p.repeat
             rep = 0
+            rangeStart = -1
+            rangeEnd = -1
+            anchorIndex = -1
             val start = if (index >= 0) index else p.index
             player.setMediaItems(items(m), start.coerceIn(0, m.manifest.sentences.size - 1), 0)
             player.prepare()
@@ -176,6 +242,8 @@ class PlaybackService : MediaSessionService() {
                     MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
                         .add(SessionCommand(CMD_OPEN, Bundle.EMPTY))
                         .add(SessionCommand(CMD_MODE, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_SLEEP, Bundle.EMPTY))
+                        .add(SessionCommand(CMD_RANGE, Bundle.EMPTY))
                         .build(),
                 )
             }
@@ -207,6 +275,16 @@ class PlaybackService : MediaSessionService() {
                     material?.let {
                         library.saveProgress(it.id, Progress(player.currentMediaItemIndex, mode, repeat))
                     }
+                    publishState()
+                }
+                CMD_SLEEP -> {
+                    sleepUntil = args.getLong(KEY_SLEEP, 0)
+                    publishState()
+                }
+                CMD_RANGE -> {
+                    rangeStart = args.getInt(KEY_RANGE_START, -1)
+                    rangeEnd = args.getInt(KEY_RANGE_END, -1)
+                    clampRange()
                     publishState()
                 }
                 else -> return super.onCustomCommand(session, controller, customCommand, args)
@@ -241,11 +319,16 @@ class PlaybackService : MediaSessionService() {
     companion object {
         const val CMD_OPEN = "repi.open"
         const val CMD_MODE = "repi.mode"
+        const val CMD_SLEEP = "repi.sleep"
+        const val CMD_RANGE = "repi.range"
         const val KEY_MATERIAL = "material"
         const val KEY_PLAY = "play"
         const val KEY_INDEX = "index"
         const val KEY_MODE = "mode"
         const val KEY_REPEAT = "repeat"
         const val KEY_REP = "rep"
+        const val KEY_SLEEP = "sleep"
+        const val KEY_RANGE_START = "rangeStart"
+        const val KEY_RANGE_END = "rangeEnd"
     }
 }

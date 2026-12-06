@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -41,6 +43,9 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -62,16 +67,23 @@ import io.github.with5.repi.PlayState
 import io.github.with5.repi.PlayerModel
 import io.github.with5.repi.R
 import io.github.with5.repi.Sentence
+import io.github.with5.repi.StudyModel
+import io.github.with5.repi.toSaved
 import io.github.with5.repi.tokenAt
+import java.time.ZonedDateTime
 
 private val speeds = listOf(0.7f, 0.85f, 1f, 1.15f, 1.3f)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlayerScreen(model: PlayerModel, material: Material, onBack: () -> Unit) {
+fun PlayerScreen(model: PlayerModel, study: StudyModel, material: Material, onBack: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val showTrans by model.showTranslation.collectAsStateWithLifecycle()
     val hideText by model.hideText.collectAsStateWithLifecycle()
+    val dict by study.dictUi.collectAsStateWithLifecycle()
+    val book by study.words.collectAsStateWithLifecycle()
+    var picked by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var resume by remember { mutableStateOf(false) }
     val sentences = material.manifest.sentences
     val isOpen = state.materialId == material.id
     val current = (if (isOpen) state.index else model.library.progress(material.id).index)
@@ -104,6 +116,15 @@ fun PlayerScreen(model: PlayerModel, material: Material, onBack: () -> Unit) {
                     showTrans = showTrans && !zh,
                     hideText = hideText,
                     onClick = { if (isOpen) model.seekTo(i) else model.open(material.id, index = i) },
+                    onWord = if (i == current && !hideText) {
+                        { token ->
+                            if (lookable(token)) {
+                                resume = state.playing && isOpen
+                                model.pause()
+                                picked = token to s.text
+                            }
+                        }
+                    } else null,
                 )
             }
         }
@@ -165,6 +186,30 @@ fun PlayerScreen(model: PlayerModel, material: Material, onBack: () -> Unit) {
             }
         }
     }
+    picked?.let { (token, sentence) ->
+        val result = study.lookup(token)
+        val head = result?.let { savedHead(it) }
+        WordSheet(
+            token, result, dict,
+            saved = head != null && book.words.any { it.word.equals(head, true) },
+            onDismiss = {
+                picked = null
+                if (resume) {
+                    resume = false
+                    model.togglePlay()
+                }
+            },
+            onSave = {
+                result?.let {
+                    study.addWord(it.toSaved(sentence, material.manifest.source?.id ?: 0, ZonedDateTime.now()))
+                }
+            },
+            onRemove = { head?.let(study::removeWord) },
+            onDownloadComputer = study::downloadFromComputer,
+            onDownloadWeb = study::downloadFromWeb,
+            onCancelDownload = study::cancelDownload,
+        )
+    }
 }
 
 /**
@@ -202,6 +247,7 @@ private fun bigSize(s: Sentence): TextUnit = when {
 private fun SentenceRow(
     i: Int, s: Sentence, current: Boolean, posMs: Long,
     showTrans: Boolean, hideText: Boolean, onClick: () -> Unit,
+    onWord: ((String) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -218,6 +264,7 @@ private fun SentenceRow(
                 val size = bigSize(s)
                 when {
                     hideText -> Text("· · ·", color = colors.onSurfaceVariant, fontSize = if (current) size else 16.sp)
+                    current && onWord != null && s.tokens.isNotEmpty() -> TappableSentence(s, posMs, size, onWord)
                     current -> Text(
                         karaoke(s, posMs, colors.primary, colors.onSecondaryContainer),
                         fontSize = size, lineHeight = size * 1.4f,
@@ -251,6 +298,32 @@ private fun karaoke(s: Sentence, posMs: Long, accent: Color, text: Color): Annot
     }
 }
 
+/** The current sentence as tappable words, with the one being said marked. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TappableSentence(s: Sentence, posMs: Long, size: TextUnit, onWord: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val active = if (posMs < 0) -1 else s.tokenAt(posMs)
+    FlowRow {
+        s.tokens.forEachIndexed { i, t ->
+            val color = when {
+                active < 0 -> colors.onSecondaryContainer
+                i == active -> colors.primary
+                i < active -> colors.onSecondaryContainer
+                else -> colors.onSecondaryContainer.copy(alpha = 0.4f)
+            }
+            val word = lookable(t.text)
+            Text(
+                (if (t.space) " " else "") + t.text,
+                color = color,
+                fontSize = size,
+                fontWeight = if (i == active) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = if (word) Modifier.clickable { onWord(t.text) } else Modifier,
+            )
+        }
+    }
+}
+
 /** Two rows: the loop mode with its repeat count, then speed, transport and place. */
 @Composable
 private fun Controls(
@@ -260,6 +333,7 @@ private fun Controls(
     val mode = state.mode
     val repeat = state.repeat
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SleepAndRange(model, state, index)
         Row(verticalAlignment = Alignment.CenterVertically) {
             SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
                 SegmentedButton(
@@ -316,3 +390,54 @@ private fun Controls(
 }
 
 private fun speedLabel(v: Float) = if (v == 1f) "1.0x" else "${v}x"
+
+/** A Latin letter, which is what the English dictionary can look up. */
+private fun lookable(token: String) = token.any { it < '\u0250' && it.isLetter() }
+
+/** A sleep timer, and a loop over a stretch of sentences. */
+@Composable
+private fun SleepAndRange(model: PlayerModel, state: PlayState, index: Int) {
+    val now = System.currentTimeMillis()
+    val leftMin = if (state.sleepUntil > now) ((state.sleepUntil - now) / 60_000L).toInt() + 1 else 0
+    // The chip that covers the time still left stays selected, so a 60-minute
+    // timer does not appear to switch off once fewer than 58 minutes remain.
+    val activeMinutes = when {
+        leftMin <= 0 -> 0
+        leftMin <= 15 -> 15
+        leftMin <= 30 -> 30
+        else -> 60
+    }
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("睡眠", style = MaterialTheme.typography.labelLarge)
+        listOf(15, 30, 60).forEach { minutes ->
+            val on = minutes == activeMinutes
+            FilterChip(
+                selected = on,
+                onClick = { model.setSleep(if (on) 0 else minutes) },
+                label = { Text(if (on) "还剩${leftMin}分" else "${minutes}分钟") },
+            )
+        }
+        val start = state.rangeStart
+        val end = state.rangeEnd
+        val label = when {
+            start < 0 -> "句段循环"
+            end < start -> "选终点 · 从第${start + 1}句"
+            else -> "第${start + 1}–${end + 1}句"
+        }
+        FilterChip(
+            selected = start >= 0,
+            onClick = {
+                when {
+                    start < 0 -> model.setRange(index, -1)
+                    end < start -> model.setRange(minOf(start, index), maxOf(start, index))
+                    else -> model.setRange(-1, -1)
+                }
+            },
+            label = { Text(label) },
+        )
+    }
+}

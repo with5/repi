@@ -16,6 +16,9 @@
 //	GET    /api/v1/news/sources      [{"id","name","url"}]
 //	GET    /api/v1/news?source=a,b&refresh=1  {"items":[{"source","title","url","summary","published"}],"errors":{id:msg}}
 //	GET    /api/v1/article?url=…     {"title","text"}: the body of a post, ready to be read
+//	GET    /api/v1/dict              the desktop's ecdict.bin, when it has been downloaded
+//	GET    /api/v1/study             {"materials":[{"id","index","opened","tags"}],"words","removed"}
+//	POST   /api/v1/study             {"device","progress","words","removed","listened","perMaterial"} → the merged study
 //
 // A material's pack is read in the voice and speed given, or, when they are
 // left out, in those the desktop app reads that material with, so the
@@ -42,6 +45,7 @@ import (
 
 	"repi/internal/feed"
 	"repi/internal/pack"
+	"repi/internal/store"
 	"repi/internal/text"
 )
 
@@ -88,6 +92,15 @@ type Server struct {
 	Dir       string       // where the packs being made are written
 	// Keep is how long a finished pack waits to be fetched, an hour when 0.
 	Keep time.Duration
+	// Dict is the ecdict.bin the phone may download. Empty or missing is a 404.
+	Dict string
+	// Study is the desktop's words, positions and tags. Nil turns sync off.
+	Study func() store.StudyView
+	// ApplyStudy merges a phone's report and returns the merged state.
+	ApplyStudy func(store.PhoneStudy) (store.StudyView, error)
+	// Adopt stores a text the phone asked to have read, so it shows up in the
+	// desktop library. Nil leaves the text only in the pack sent to the phone.
+	Adopt func(title, text string) (id int, err error)
 
 	mu   sync.Mutex
 	jobs map[string]*job
@@ -149,12 +162,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/news/sources", s.newsSources)
 	mux.HandleFunc("GET /api/v1/news", s.news)
 	mux.HandleFunc("GET /api/v1/article", s.article)
+	mux.HandleFunc("GET /api/v1/dict", s.dict)
+	mux.HandleFunc("GET /api/v1/study", s.getStudy)
+	mux.HandleFunc("POST /api/v1/study", s.postStudy)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(r) {
 			fail(w, http.StatusUnauthorized, "令牌不对")
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		limit := int64(maxBody)
+		if r.URL.Path == "/api/v1/study" {
+			limit = 8 << 20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -376,6 +396,51 @@ func (s *Server) news(w http.ResponseWriter, r *http.Request) {
 	reply(w, s.News.Latest(r.Context(), ids, r.URL.Query().Get("refresh") == "1"))
 }
 
+func (s *Server) dict(w http.ResponseWriter, r *http.Request) {
+	if s.Dict == "" {
+		fail(w, http.StatusNotFound, "电脑上还没有词典，先在电脑版里查一次词并下载")
+		return
+	}
+	f, err := os.Open(s.Dict)
+	if err != nil {
+		fail(w, http.StatusNotFound, "电脑上还没有词典，先在电脑版里查一次词并下载")
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, "ecdict.bin", time.Time{}, f)
+}
+
+func (s *Server) getStudy(w http.ResponseWriter, _ *http.Request) {
+	if s.Study == nil {
+		fail(w, http.StatusNotFound, "没有资料库")
+		return
+	}
+	reply(w, s.Study())
+}
+
+func (s *Server) postStudy(w http.ResponseWriter, r *http.Request) {
+	if s.ApplyStudy == nil {
+		fail(w, http.StatusNotFound, "没有资料库")
+		return
+	}
+	var in store.PhoneStudy
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		fail(w, http.StatusBadRequest, "请求不对")
+		return
+	}
+	if in.Device == "" || len(in.Device) > 80 || strings.ContainsAny(in.Device, "/\\") {
+		fail(w, http.StatusBadRequest, "缺少设备标识")
+		return
+	}
+	view, err := s.ApplyStudy(in)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	reply(w, view)
+}
+
 func (s *Server) article(w http.ResponseWriter, r *http.Request) {
 	u := r.URL.Query().Get("url")
 	if s.Article == nil {
@@ -415,6 +480,16 @@ func (s *Server) start(w http.ResponseWriter, req request, lang string, origin *
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = firstWords(sents[0], 36)
+	}
+	// A text the phone composed (pasted, or an article) is not one of the
+	// desktop's materials yet. Keep it, and point the pack at that ID.
+	if origin == nil && s.Adopt != nil {
+		id, err := s.Adopt(title, req.Text)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		origin = &pack.Origin{Server: s.ID, ID: id, Hash: TextHash(req.Text)}
 	}
 	src := pack.Source{Title: title, Lang: lang, Voice: req.Voice, Speed: req.Speed, Sentences: sents, Origin: origin}
 	src.Audio = func(ctx context.Context, i int) (string, error) {

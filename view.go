@@ -21,6 +21,7 @@ func (m *model) view(c *ui.Context) {
 		m.wake.Store(&inv)
 	}
 	c.SetTheme(m.theme.Theme())
+	m.pullMaterials()
 	t := c.Theme()
 	if !m.editing {
 		if c.Shortcut(ui.Shift, ui.KeySlash) {

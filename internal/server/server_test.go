@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"repi/internal/store"
 )
 
 // silentWAV writes a 16 kHz mono PCM WAV of d of silence.
@@ -148,6 +150,50 @@ func TestJob(t *testing.T) {
 	}
 }
 
+func TestJobKeepsTextInLibrary(t *testing.T) {
+	s, hs, _ := newTest(t)
+	s.ID = "pc1"
+	s.Adopt = func(title, text string) (int, error) {
+		if title != "Story" || text != "Hello there. How are you?" {
+			t.Errorf("adopt %q %q", title, text)
+		}
+		return 9, nil
+	}
+	res := do(t, hs, "POST", "/api/v1/jobs", "secret", request{Title: "Story", Text: "Hello there. How are you?", Voice: "kokoro:af_heart"})
+	var j job
+	json.NewDecoder(res.Body).Decode(&j)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d %+v", res.StatusCode, j)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for j.State == "running" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		json.NewDecoder(do(t, hs, "GET", "/api/v1/jobs/"+j.ID, "secret", nil).Body).Decode(&j)
+	}
+	res = do(t, hs, "GET", "/api/v1/jobs/"+j.ID+"/pack", "secret", nil)
+	b, _ := io.ReadAll(res.Body)
+	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man struct {
+		Source struct {
+			Server string
+			ID     int
+		}
+	}
+	for _, f := range z.File {
+		if f.Name == "manifest.json" {
+			r, _ := f.Open()
+			json.NewDecoder(r).Decode(&man)
+			r.Close()
+		}
+	}
+	if man.Source.Server != "pc1" || man.Source.ID != 9 {
+		t.Fatalf("source %+v", man.Source)
+	}
+}
+
 func TestUnknownVoice(t *testing.T) {
 	_, hs, _ := newTest(t)
 	res := do(t, hs, "POST", "/api/v1/jobs", "secret", request{Text: "Hi.", Voice: "nope"})
@@ -213,5 +259,57 @@ func TestMaterialJob(t *testing.T) {
 	}
 	if len(*said) != 1 || (*said)[0] != "kokoro:af_heart|One line." {
 		t.Fatalf("said %q", *said)
+	}
+}
+
+func TestDictAndStudyHTTP(t *testing.T) {
+	s, hs, _ := newTest(t)
+	if res := do(t, hs, "GET", "/api/v1/dict", "secret", nil); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing dict: %d", res.StatusCode)
+	}
+	bin := filepath.Join(t.TempDir(), "ecdict.bin")
+	if err := os.WriteFile(bin, []byte("RPDICT1\nxyz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.Dict = bin
+	res := do(t, hs, "GET", "/api/v1/dict", "secret", nil)
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || string(body) != "RPDICT1\nxyz" {
+		t.Fatalf("dict: %d %q", res.StatusCode, body)
+	}
+
+	s.Study = func() store.StudyView {
+		return store.StudyView{
+			Materials: []store.StudyMaterial{{ID: 3, Index: 2, Tags: []string{"news"}}},
+			Words:     []store.Word{},
+		}
+	}
+	s.ApplyStudy = func(in store.PhoneStudy) (store.StudyView, error) {
+		if in.Device != "phone-1" || in.Listened["2026-12-06"] != 1500 || in.PerMaterial[3] != 1500 {
+			t.Errorf("study in %+v", in)
+		}
+		return s.Study(), nil
+	}
+	res = do(t, hs, "POST", "/api/v1/study", "secret", map[string]any{
+		"device":      "phone-1",
+		"listened":    map[string]int64{"2026-12-06": 1500},
+		"perMaterial": map[string]int64{"3": 1500},
+	})
+	body, _ = io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("study: %d %s", res.StatusCode, body)
+	}
+	var view store.StudyView
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Materials) != 1 || view.Materials[0].ID != 3 || view.Materials[0].Tags[0] != "news" || view.Words == nil {
+		t.Fatalf("view %+v", view)
+	}
+	if res := do(t, hs, "POST", "/api/v1/study", "secret", map[string]any{"device": "a/b"}); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad device: %d", res.StatusCode)
+	}
+	if res := do(t, hs, "GET", "/api/v1/study", "secret", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("get study: %d", res.StatusCode)
 	}
 }

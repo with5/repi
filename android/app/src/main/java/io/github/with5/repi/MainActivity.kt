@@ -20,11 +20,14 @@ import io.github.with5.repi.ui.NewsScreen
 import io.github.with5.repi.ui.PlayerScreen
 import io.github.with5.repi.ui.RemoteScreen
 import io.github.with5.repi.ui.RepiTheme
+import io.github.with5.repi.ui.StatsScreen
+import io.github.with5.repi.ui.WordsScreen
 
 class MainActivity : ComponentActivity() {
     private val model: PlayerModel by viewModels()
     private val remote: RemoteModel by viewModels()
     private val news: NewsModel by viewModels()
+    private val study: StudyModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,19 +37,21 @@ class MainActivity : ComponentActivity() {
             RepiTheme {
                 val openId by model.openId.collectAsStateWithLifecycle()
                 val materials by model.library.materials.collectAsStateWithLifecycle()
+                val play by model.state.collectAsStateWithLifecycle()
                 val material = openId?.let { id -> materials.find { it.id == id } }
                 var remoteOpen by rememberSaveable { mutableStateOf(false) }
                 var newsOpen by rememberSaveable { mutableStateOf(false) }
+                var page by rememberSaveable { mutableStateOf("library") }
                 val article by news.state.collectAsStateWithLifecycle()
                 when {
                     material != null -> {
                         BackHandler { model.close() }
-                        PlayerScreen(model, material, onBack = model::close)
+                        PlayerScreen(model, study, material, onBack = model::close)
                     }
                     remoteOpen -> {
                         BackHandler { remote.stopAudition(); remoteOpen = false }
                         RemoteScreen(
-                            remote,
+                            remote, study, play.materialId,
                             onBack = { remote.stopAudition(); remoteOpen = false },
                             pausePlayer = model::pause,
                             onReplaced = model::delete,
@@ -68,7 +73,31 @@ class MainActivity : ComponentActivity() {
                         BackHandler { newsOpen = false }
                         NewsScreen(news, onBack = { newsOpen = false }, onConnect = { remoteOpen = true })
                     }
-                    else -> LibraryScreen(model, onRemote = { remoteOpen = true }, onNews = { newsOpen = true })
+                    page == "words" -> {
+                        val leaveWords = {
+                            if (study.review.value != null) study.endReview() else page = "library"
+                        }
+                        BackHandler(onBack = leaveWords)
+                        WordsScreen(
+                            study,
+                            onBack = leaveWords,
+                            onPlay = { sentence ->
+                                model.pause()
+                                study.playSentence(materials, sentence)
+                            },
+                        )
+                    }
+                    page == "stats" -> {
+                        BackHandler { page = "library" }
+                        StatsScreen(study, materials, onBack = { page = "library" })
+                    }
+                    else -> LibraryScreen(
+                        model, study,
+                        onRemote = { remoteOpen = true },
+                        onNews = { newsOpen = true },
+                        onWords = { page = "words" },
+                        onStats = { page = "stats" },
+                    )
                 }
             }
         }

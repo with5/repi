@@ -96,6 +96,20 @@ func serve(args []string) error {
 		},
 		Encoder: pack.BestEncoder(),
 		Dir:     filepath.Join(store.CacheDir(), "server"),
+		Dict:    filepath.Join(data, "dict", "ecdict.bin"),
+		Study: func() store.StudyView {
+			st, err := store.Open(store.DefaultPath())
+			if err != nil {
+				return store.StudyView{}
+			}
+			return st.View()
+		},
+		ApplyStudy: func(in store.PhoneStudy) (store.StudyView, error) {
+			return store.ApplyPhoneStudy(store.DefaultPath(), in)
+		},
+		Adopt: func(title, text string) (int, error) {
+			return store.AdoptText(store.DefaultPath(), title, text)
+		},
 	}
 	defer srv.Close()
 

@@ -83,7 +83,19 @@ class Library private constructor(context: Context) {
         }
     }
 
-    fun saveIndex(id: String, index: Int) = prefs.edit { putInt("$id.index", index) }
+    fun saveIndex(id: String, index: Int) = prefs.edit {
+        putInt("$id.index", index)
+        putLong("$id.opened", System.currentTimeMillis())
+    }
+
+    /** When this material's position last moved, in epoch millis. */
+    fun openedAt(id: String) = prefs.getLong("$id.opened", 0)
+
+    /** Keeps a position learned from the computer, with the time it was opened there. */
+    fun adoptProgress(id: String, index: Int, openedMs: Long) = prefs.edit {
+        putInt("$id.index", index.coerceAtLeast(0))
+        if (openedMs > 0) putLong("$id.opened", openedMs)
+    }
 
     private fun lastOpened(id: String) = prefs.getLong("$id.opened", 0)
 

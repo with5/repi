@@ -59,6 +59,7 @@ import io.github.with5.repi.R
 import io.github.with5.repi.RemoteModel
 import io.github.with5.repi.RemoteState
 import io.github.with5.repi.RemoteVoice
+import io.github.with5.repi.StudyModel
 import io.github.with5.repi.isChinese
 
 private val speeds = listOf(0.8f, 0.9f, 1f, 1.1f, 1.2f)
@@ -70,12 +71,16 @@ private const val zhSample = "今天天气很好，我们一起去公园散步�
 @Composable
 fun RemoteScreen(
     model: RemoteModel,
+    study: StudyModel,
+    playingId: String?,
     onBack: () -> Unit,
     pausePlayer: () -> Unit,
     onReplaced: (String) -> Unit,
     onDone: (Material) -> Unit,
 ) {
     val state by model.state.collectAsStateWithLifecycle()
+    val syncing by study.syncing.collectAsStateWithLifecycle()
+    val studyMessage by study.message.collectAsStateWithLifecycle()
     var title by rememberSaveable { mutableStateOf("") }
     var text by rememberSaveable { mutableStateOf("") }
     var editing by rememberSaveable { mutableStateOf(false) }
@@ -92,6 +97,12 @@ fun RemoteScreen(
         state.error?.let {
             snackbar.showSnackbar(it)
             model.errorShown()
+        }
+    }
+    LaunchedEffect(studyMessage) {
+        studyMessage?.let {
+            snackbar.showSnackbar(it)
+            study.messageShown()
         }
     }
 
@@ -117,6 +128,19 @@ fun RemoteScreen(
         ) {
             item {
                 Connection(model, state, editing || state.voices.isEmpty(), onEdit = { editing = it })
+            }
+            item {
+                Button(
+                    onClick = { study.sync(model.library, playingId) },
+                    enabled = !syncing && model.url.isNotBlank() && model.token.isNotBlank() && !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (syncing) "正在同步学习记录…" else "同步学习记录") }
+                Text(
+                    "合并进度、生词和收听时间。正在听的那一篇先不动，下次打开再用较新的进度。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             if (state.voices.isEmpty()) return@LazyColumn
 

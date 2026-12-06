@@ -130,6 +130,17 @@ class RemoteClient(base: String, private val token: String) {
         runCatching { request("DELETE", "/api/v1/jobs/$id") }
     }
 
+    /** The computer's dictionary file, written to [into]. */
+    suspend fun downloadDict(into: File) {
+        request("GET", "/api/v1/dict", into = into, timeoutMs = 180_000)
+    }
+
+    /** Sends this phone's study records and returns the merged ones. */
+    suspend fun pushStudy(body: StudyPushDto): StudyViewDto {
+        val bytes = studyJson.encodeToString(StudyPushDto.serializer(), body).encodeToByteArray()
+        return studyJson.decodeFromString(StudyViewDto.serializer(), request("POST", "/api/v1/study", bytes, timeoutMs = 60_000).decodeToString())
+    }
+
     private fun body(r: JobRequest) = json.encodeToString(JobRequest.serializer(), r).encodeToByteArray()
 
     private suspend fun request(
