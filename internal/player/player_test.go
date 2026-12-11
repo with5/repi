@@ -201,3 +201,65 @@ func (o *blockOut) Play(path string) (Handle, error) {
 	o.started <- struct{}{}
 	return blockHandle{make(chan struct{}), o}, nil
 }
+
+// seekOut plays forever until stopped, at 2s in, and logs where each sound
+// started.
+type seekOut struct {
+	mu   sync.Mutex
+	from []time.Duration
+	c    chan struct{}
+}
+
+type seekHandle struct{}
+
+func (seekHandle) Done() <-chan struct{}   { return nil }
+func (seekHandle) Stop()                   {}
+func (seekHandle) Position() time.Duration { return 2 * time.Second }
+func (seekHandle) Duration() time.Duration { return 5 * time.Second }
+
+func (o *seekOut) Play(path string) (Handle, error) { return o.PlayFrom(path, 0) }
+
+func (o *seekOut) PlayFrom(path string, from time.Duration) (Handle, error) {
+	o.mu.Lock()
+	o.from = append(o.from, from)
+	o.mu.Unlock()
+	o.c <- struct{}{}
+	return seekHandle{}, nil
+}
+
+func (o *seekOut) starts() []time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]time.Duration(nil), o.from...)
+}
+
+func TestPauseResumesMidSentence(t *testing.T) {
+	out := &seekOut{c: make(chan struct{}, 8)}
+	p := newFast(fakeSrc{}, out)
+	defer p.Close()
+	p.SetCount(3)
+	p.Play()
+	<-out.c
+	waitFor(t, func() bool { _, ok := p.Now(); return ok })
+	p.Pause()
+	waitFor(t, func() bool { _, ok := p.Now(); return !ok })
+	p.Play()
+	<-out.c
+	waitFor(t, func() bool { _, ok := p.Now(); return ok })
+	// A Seek, even to the same sentence, starts it from its start.
+	p.Pause()
+	waitFor(t, func() bool { _, ok := p.Now(); return !ok })
+	p.Seek(0)
+	p.Play()
+	<-out.c
+	got := out.starts()
+	want := []time.Duration{0, 2 * time.Second, 0}
+	if len(got) != len(want) {
+		t.Fatalf("starts = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("starts = %v, want %v", got, want)
+		}
+	}
+}

@@ -20,7 +20,10 @@ type cardHandle struct {
 }
 
 // Play implements Output.
-func (SoundCard) Play(path string) (Handle, error) {
+func (c SoundCard) Play(path string) (Handle, error) { return c.PlayFrom(path, 0) }
+
+// PlayFrom implements SeekOutput.
+func (SoundCard) PlayFrom(path string, from time.Duration) (Handle, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -32,6 +35,9 @@ func (SoundCard) Play(path string) (Handle, error) {
 	}
 	h := &cardHandle{p: p, done: make(chan struct{})}
 	h.off = p.OnEnd(func() { h.once.Do(func() { close(h.done) }) })
+	if from > 0 {
+		p.Seek(from) // Play then fades in, without a click
+	}
 	p.Play()
 	return h, nil
 }

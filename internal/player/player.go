@@ -41,6 +41,12 @@ type Output interface {
 	Play(path string) (Handle, error)
 }
 
+// SeekOutput is an Output that can start a sound partway through, which
+// lets Play resume a paused sentence where it stopped.
+type SeekOutput interface {
+	PlayFrom(path string, from time.Duration) (Handle, error)
+}
+
 // Snapshot is the state the interface shows.
 type Snapshot struct {
 	Index   int  // sentence being played (or to be played)
@@ -72,6 +78,13 @@ type nowPlaying struct {
 	index int
 	path  string
 	h     Handle
+}
+
+// resumePoint is where Pause stopped a sentence.
+type resumePoint struct {
+	index int
+	path  string
+	pos   time.Duration
 }
 
 // Now describes the sound being played.
@@ -109,6 +122,7 @@ type Player struct {
 	snap   Snapshot
 	cancel context.CancelFunc // ends the iteration in progress
 	now    *nowPlaying        // the sound being played, nil between sounds
+	resume *resumePoint       // where the last Pause stopped, if mid-sound
 	wake   chan struct{}
 	quit   chan struct{}
 	closed bool
@@ -158,6 +172,7 @@ func (p *Player) SetCount(n int) {
 	p.update(func(s *Snapshot) {
 		p.n = n
 		*s = Snapshot{Mode: s.Mode, Repeat: s.Repeat, Failed: map[int]string{}}
+		p.resume = nil
 	}, true)
 }
 
@@ -166,9 +181,15 @@ func (p *Player) Play() {
 	p.update(func(s *Snapshot) { s.Playing = p.n > 0 }, false)
 }
 
-// Pause stops the sound; Play starts the current sentence again.
+// Pause stops the sound; Play goes on from where it stopped, if the
+// output can (SeekOutput), or else starts the current sentence again.
 func (p *Player) Pause() {
-	p.update(func(s *Snapshot) { s.Playing = false }, true)
+	p.update(func(s *Snapshot) {
+		if s.Playing && p.now != nil && p.now.index == s.Index {
+			p.resume = &resumePoint{index: p.now.index, path: p.now.path, pos: p.now.h.Position()}
+		}
+		s.Playing = false
+	}, true)
 }
 
 // Toggle switches between Play and Pause.
@@ -186,6 +207,7 @@ func (p *Player) Seek(i int) {
 		if p.n > 0 {
 			s.Index, s.Rep = min(max(i, 0), p.n-1), 0
 		}
+		p.resume = nil
 	}, true)
 }
 
@@ -206,7 +228,9 @@ func (p *Player) SetRepeat(n int) { p.update(func(s *Snapshot) { s.Repeat = max(
 
 // Restart plays the current sentence again from its start, as after the
 // voice or speed changed.
-func (p *Player) Restart() { p.update(func(s *Snapshot) { s.Rep = 0 }, true) }
+func (p *Player) Restart() {
+	p.update(func(s *Snapshot) { s.Rep, p.resume = 0, nil }, true)
+}
 
 func (p *Player) count() int {
 	p.mu.Lock()
@@ -318,9 +342,20 @@ func (p *Player) playOne(ctx context.Context, i int) error {
 	}
 	p.mu.Lock()
 	p.snap.Waiting = false
+	var from time.Duration
+	if r := p.resume; r != nil && r.index == i && r.path == path {
+		from = r.pos
+	}
+	p.resume = nil
 	p.mu.Unlock()
 	p.changed()
-	h, err := p.out.Play(path)
+	var h Handle
+	if so, ok := p.out.(SeekOutput); ok && from > 0 {
+		h, err = so.PlayFrom(path, from)
+	} else {
+		from = 0
+		h, err = p.out.Play(path)
+	}
 	if err != nil {
 		return err
 	}
@@ -332,7 +367,7 @@ func (p *Player) playOne(ctx context.Context, i int) error {
 		p.now = nil
 		p.mu.Unlock()
 		if p.OnHeard != nil {
-			if heard := min(h.Position(), h.Duration()); heard > 0 {
+			if heard := min(h.Position(), h.Duration()) - from; heard > 0 {
 				p.OnHeard(heard)
 			}
 		}
